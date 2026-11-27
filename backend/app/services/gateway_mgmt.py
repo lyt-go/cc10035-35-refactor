@@ -1,6 +1,7 @@
 """网关管理领域服务：IoT网关节点的接入、监控与健康管理。
 
 提供网关心跳、健康检查、负载统计、设备分配等真实业务能力。
+网关缓存测算的健康侧判定与解释也由本模块给出。
 """
 from __future__ import annotations
 
@@ -19,6 +20,32 @@ def _now() -> str:
 
 def _now_dt() -> datetime:
     return datetime.now(CST)
+
+
+def is_gateway_abnormal(gw_status: str, health: str) -> bool:
+    """异常状态判定：网关离线/降级，或健康状态为异常。"""
+    return gw_status in ("离线", "降级") or health == "异常"
+
+
+def explain_health_snapshot(gw_status: str, health: str) -> dict[str, Any]:
+    """网关管理侧对一次缓存测算所采用的健康依据作出解释。"""
+    abnormal = is_gateway_abnormal(gw_status, health)
+    if abnormal:
+        text = (
+            f"网关状态「{gw_status or '未知'}」/健康「{health or '未知'}」属异常状态，"
+            "测算按现有算法估算条目与释放容量"
+        )
+    else:
+        text = (
+            f"网关状态「{gw_status or '未知'}」/健康「{health or '未知'}」状态正常，"
+            "测算条数与释放容量为0"
+        )
+    return {
+        "网关状态": gw_status,
+        "健康状态": health,
+        "异常状态": abnormal,
+        "健康解释": text,
+    }
 
 
 class GatewayMgmtService(BaseModuleService):
@@ -208,6 +235,24 @@ class GatewayMgmtService(BaseModuleService):
         }
 
     # ========== 跨模块方法 ==========
+
+    def explain_estimate_health(self, gateway_id: str) -> dict[str, Any]:
+        """网关管理侧解释网关缓存测算的健康依据。
+
+        读取网关当前状态与健康，给出是否异常状态及说明，
+        供缓存空间测算与续办配置调整核对使用。
+        """
+        rows = store.rows(self.MODULE)
+        gw = None
+        for row in rows:
+            if row.get("网关编号") == gateway_id:
+                gw = row
+                break
+        if gw is None:
+            return {"ok": False, "message": f"网关 {gateway_id} 不存在"}
+
+        explanation = explain_health_snapshot(gw.get("status", ""), gw.get("健康状态", ""))
+        return {"ok": True, "网关编号": gateway_id, **explanation}
 
     def manage_cache_for_gateway(self, gateway_id: str, cache_size: str, eviction_strategy: str) -> dict[str, Any]:
         """在网关上配置边缘缓存，根据网关健康状态调整缓存策略。

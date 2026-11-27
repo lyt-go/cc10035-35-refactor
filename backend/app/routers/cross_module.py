@@ -132,6 +132,56 @@ def flow7_gateway_cache_matrix():
     return {"data": cross_service.query_gateway_cache_matrix()}
 
 
+@router.post("/flow7/estimate")
+def flow7_estimate_cache_space(
+    gateway_id: str = Query(..., description="网关编号"),
+):
+    """网关缓存空间测算：同轮健康+缓存配置快照，证据由服务端保留。"""
+    return cross_service.estimate_gateway_cache_space(gateway_id)
+
+
+@router.get("/flow7/estimates")
+def flow7_list_cache_estimates(gateway_id: str | None = None):
+    """查询服务端保留的缓存空间测算证据。"""
+    return {"data": cross_service.list_cache_estimates(gateway_id)}
+
+
+@router.post("/flow7/adjustments")
+def flow7_submit_cache_adjustment(
+    gateway_id: str = Query(..., description="网关编号"),
+    estimate_id: str = Query(..., description="测算编号"),
+):
+    """以查到的空间发起续办配置调整申请。"""
+    return cross_service.submit_cache_adjustment(gateway_id, estimate_id)
+
+
+@router.get("/flow7/adjustments")
+def flow7_list_cache_adjustments(gateway_id: str | None = None):
+    """查询续办配置调整单列表。"""
+    return {"data": cross_service.list_cache_adjustments(gateway_id)}
+
+
+@router.get("/flow7/adjustments/{adjustment_id}")
+def flow7_cache_adjustment_detail(adjustment_id: str):
+    """调整详情：原测算证据与实际办理依据同屏核对。"""
+    result = cross_service.get_cache_adjustment(adjustment_id)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message"))
+    return result
+
+
+@router.post("/flow7/adjustments/{adjustment_id}/settle")
+def flow7_settle_cache_adjustment(adjustment_id: str):
+    """办结调整：核对实际生效轮次，边缘缓存按最终证据执行。"""
+    return cross_service.settle_cache_adjustment(adjustment_id)
+
+
+@router.post("/flow7/adjustments/{adjustment_id}/abort")
+def flow7_abort_cache_adjustment(adjustment_id: str):
+    """中止调整：其他调整单不继承本单未生效的容量。"""
+    return cross_service.abort_cache_adjustment(adjustment_id)
+
+
 # ==================== Flow 8: 固件升级与聚合分发 ====================
 
 @router.post("/flow8/ota-dispatch")

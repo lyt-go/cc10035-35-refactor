@@ -1,6 +1,7 @@
 """边缘缓存领域服务：IoT边端缓存配置、刷新与命中率管理。
 
 提供缓存预热、命中率统计、TTL管理、缓存失效等真实业务能力。
+网关缓存测算的容量侧算法（MB 解析、条目估算、无效值兜底）由本模块给出。
 """
 from __future__ import annotations
 
@@ -8,9 +9,14 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from app.services.base import BaseModuleService
+from app.services.gateway_mgmt import is_gateway_abnormal
 from app.store import store
 
 CST = timezone(timedelta(hours=8))
+
+DEFAULT_CACHE_SIZE_MB = 256
+ESTIMATE_ENTRIES_PER_MB = 20
+ESTIMATE_RELEASE_RATIO = 0.3
 
 
 def _now() -> str:
@@ -19,6 +25,44 @@ def _now() -> str:
 
 def _now_dt() -> datetime:
     return datetime.now(CST)
+
+
+def parse_cache_size_mb(size_value: Any, default: int = DEFAULT_CACHE_SIZE_MB) -> int:
+    """MB 解析：去掉 "MB" 后缀转 int；无效值兜底 default（默认 256）。"""
+    try:
+        return int(str(size_value).replace("MB", ""))
+    except (ValueError, TypeError):
+        return default
+
+
+def estimate_cache_release(size_mb: int, abnormal: bool) -> dict[str, Any]:
+    """现行测算算法：异常状态下 条数=MB×20、释放容量=round(MB×0.3, 1)，正常为 0。"""
+    if abnormal:
+        return {
+            "测算条数": size_mb * ESTIMATE_ENTRIES_PER_MB,
+            "释放容量MB": round(size_mb * ESTIMATE_RELEASE_RATIO, 1),
+        }
+    return {"测算条数": 0, "释放容量MB": 0}
+
+
+def explain_capacity_snapshot(size_text: Any, size_mb: int, abnormal: bool) -> dict[str, Any]:
+    """边缘缓存侧对一次缓存测算所采用的容量依据作出解释。"""
+    release = estimate_cache_release(size_mb, abnormal)
+    if abnormal:
+        text = (
+            f"缓存大小「{size_text}」解析为 {size_mb}MB，异常状态下按 条数=MB×20、"
+            f"释放=MB×0.3 估算：{release['测算条数']} 条 / {release['释放容量MB']}MB"
+        )
+    else:
+        text = f"缓存大小「{size_text}」解析为 {size_mb}MB，网关状态正常，测算条数与释放容量为 0"
+    return {
+        "缓存大小": size_text,
+        "解析MB": size_mb,
+        "异常状态": abnormal,
+        "测算条数": release["测算条数"],
+        "释放容量MB": release["释放容量MB"],
+        "容量解释": text,
+    }
 
 
 class EdgeCacheService(BaseModuleService):
@@ -82,10 +126,7 @@ class EdgeCacheService(BaseModuleService):
             return {"ok": False, "message": f"缓存配置 {config_id} 不存在"}
 
         # 根据缓存大小估算预热键数
-        try:
-            size_mb = int(cfg.get("缓存大小", "256").replace("MB", ""))
-        except (ValueError, TypeError):
-            size_mb = 256
+        size_mb = parse_cache_size_mb(cfg.get("缓存大小", "256"))
 
         warmup_keys = min(size_mb * 10, 5000)
         estimated_time = round(size_mb * 0.05, 1)
@@ -115,10 +156,7 @@ class EdgeCacheService(BaseModuleService):
         total_hit_rate = 0
 
         for cfg in active:
-            try:
-                size_mb = int(cfg.get("缓存大小", "256").replace("MB", ""))
-            except (ValueError, TypeError):
-                size_mb = 256
+            size_mb = parse_cache_size_mb(cfg.get("缓存大小", "256"))
 
             strategy = cfg.get("淘汰策略", "LRU")
             # 模拟命中率计算
@@ -168,13 +206,10 @@ class EdgeCacheService(BaseModuleService):
         if cfg is None:
             return {"ok": False, "message": f"缓存配置 {config_id} 不存在"}
 
-        # 模拟失效条目数
-        try:
-            size_mb = int(cfg.get("缓存大小", "256").replace("MB", ""))
-        except (ValueError, TypeError):
-            size_mb = 256
-
-        invalidated = size_mb * 20
+        # 模拟失效条目数（现行算法：条数=MB×20，释放=MB×0.3）
+        size_mb = parse_cache_size_mb(cfg.get("缓存大小", "256"))
+        estimate = estimate_cache_release(size_mb, abnormal=True)
+        invalidated = estimate["测算条数"]
 
         return {
             "ok": True,
@@ -182,10 +217,42 @@ class EdgeCacheService(BaseModuleService):
             "配置编号": config_id,
             "失效模式": pattern,
             "失效条目数": invalidated,
-            "释放空间MB": round(size_mb * 0.3, 1),
+            "释放空间MB": estimate["释放容量MB"],
         }
 
     # ========== 跨模块方法 ==========
+
+    def explain_estimate_capacity(self, config_id: str) -> dict[str, Any]:
+        """边缘缓存侧解释网关缓存测算的容量依据。
+
+        给出缓存大小的 MB 解析结果与现行估算算法在异常/正常状态下的
+        条目与释放容量，供缓存空间测算与续办配置调整核对使用。
+        """
+        rows = store.rows(self.MODULE)
+        cfg = None
+        for row in rows:
+            if row.get("配置编号") == config_id:
+                cfg = row
+                break
+        if cfg is None:
+            return {"ok": False, "message": f"缓存配置 {config_id} 不存在"}
+
+        size_text = cfg.get("缓存大小", "256")
+        size_mb = parse_cache_size_mb(size_text)
+        abnormal_est = estimate_cache_release(size_mb, True)
+        return {
+            "ok": True,
+            "配置编号": config_id,
+            "缓存大小": size_text,
+            "解析MB": size_mb,
+            "淘汰策略": cfg.get("淘汰策略", "LRU"),
+            "配置状态": cfg.get("status"),
+            "异常时测算": abnormal_est,
+            "容量解释": (
+                f"缓存大小「{size_text}」解析为 {size_mb}MB；异常状态下按现有算法估算 "
+                f"{abnormal_est['测算条数']} 条、释放 {abnormal_est['释放容量MB']}MB，正常状态为 0"
+            ),
+        }
 
     def adjust_cache_by_gateway(self, config_id: str) -> dict[str, Any]:
         """根据网关健康状态动态调整边缘缓存配置。
@@ -263,18 +330,17 @@ class EdgeCacheService(BaseModuleService):
         health = gateway.get("健康状态", "")
 
         invalidated_configs = []
+        abnormal = is_gateway_abnormal(gw_status, health)
         for cfg in cache_rows:
             if cfg.get("网关编号") == gateway_id:
-                try:
-                    size_mb = int(cfg.get("缓存大小", "256").replace("MB", ""))
-                except (ValueError, TypeError):
-                    size_mb = 256
-                invalidated = size_mb * 20 if gw_status in ("离线", "降级") or health == "异常" else 0
+                size_mb = parse_cache_size_mb(cfg.get("缓存大小", "256"))
+                estimate = estimate_cache_release(size_mb, abnormal)
+                invalidated = estimate["测算条数"]
                 cfg["最近刷新"] = _now() if invalidated > 0 else cfg.get("最近刷新")
                 invalidated_configs.append({
                     "配置编号": cfg.get("配置编号"),
                     "失效条目数": invalidated,
-                    "释放空间MB": round(size_mb * 0.3, 1) if invalidated > 0 else 0,
+                    "释放空间MB": estimate["释放容量MB"] if invalidated > 0 else 0,
                 })
 
         total_invalidated = sum(c.get("失效条目数") for c in invalidated_configs)

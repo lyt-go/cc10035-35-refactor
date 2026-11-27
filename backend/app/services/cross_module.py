@@ -10,6 +10,12 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from app.services.edge_cache import (
+    estimate_cache_release,
+    explain_capacity_snapshot,
+    parse_cache_size_mb,
+)
+from app.services.gateway_mgmt import explain_health_snapshot, is_gateway_abnormal
 from app.store import store
 
 CST = timezone(timedelta(hours=8))
@@ -21,6 +27,53 @@ def _now() -> str:
 
 def _now_dt() -> datetime:
     return datetime.now(CST)
+
+
+class CacheAdjustmentLedger:
+    """续办配置调整台账：服务端保留测算证据与调整单，支持冲突核对。
+
+    测算证据一旦写入即不可改，调整单的办理依据在办结时按实际生效
+    轮次核定，任何一笔中止都不会把未生效的容量继承给另一笔。
+    """
+
+    def __init__(self) -> None:
+        self.estimates: list[dict[str, Any]] = []
+        self.adjustments: list[dict[str, Any]] = []
+        self._estimate_seq = 0
+        self._adjustment_seq = 0
+
+    def new_estimate(self, snapshot: dict[str, Any]) -> dict[str, Any]:
+        self._estimate_seq += 1
+        estimate = {"测算编号": f"EST-{self._estimate_seq:04d}", **snapshot}
+        self.estimates.append(estimate)
+        return estimate
+
+    def find_estimate(self, estimate_id: str) -> dict[str, Any] | None:
+        for est in self.estimates:
+            if est.get("测算编号") == estimate_id:
+                return est
+        return None
+
+    def new_adjustment(self, fields: dict[str, Any]) -> dict[str, Any]:
+        self._adjustment_seq += 1
+        adjustment = {"调整编号": f"ADJ-{self._adjustment_seq:04d}", **fields}
+        self.adjustments.append(adjustment)
+        return adjustment
+
+    def find_adjustment(self, adjustment_id: str) -> dict[str, Any] | None:
+        for adj in self.adjustments:
+            if adj.get("调整编号") == adjustment_id:
+                return adj
+        return None
+
+    def pending_adjustments(self, gateway_id: str) -> list[dict[str, Any]]:
+        return [
+            adj for adj in self.adjustments
+            if adj.get("网关编号") == gateway_id and adj.get("status") == "待办理"
+        ]
+
+
+cache_adjustment_ledger = CacheAdjustmentLedger()
 
 
 class CrossModuleService:
@@ -722,6 +775,257 @@ class CrossModuleService:
                 "缓存状态": matched.get("status") if matched else "未配置",
             })
         return result
+
+    # ---------- Flow 7 续办配置调整：测算 → 申请 → 办结/中止 ----------
+
+    @staticmethod
+    def _find_gateway(gateway_id: str) -> dict[str, Any] | None:
+        for row in store.rows("gateway_mgmt"):
+            if row.get("网关编号") == gateway_id:
+                return row
+        return None
+
+    @staticmethod
+    def _find_gateway_cache(gateway_id: str) -> dict[str, Any] | None:
+        for row in store.rows("edge_cache"):
+            if row.get("网关编号") == gateway_id:
+                return row
+        return None
+
+    def _snapshot_gateway_cache(self, gateway_id: str) -> dict[str, Any]:
+        """同轮快照：一次测算只采用同一轮读到的健康与缓存配置。"""
+        gateway = self._find_gateway(gateway_id) or {}
+        config = self._find_gateway_cache(gateway_id) or {}
+        return {
+            "网关编号": gateway_id,
+            "网关状态": gateway.get("status", ""),
+            "健康状态": gateway.get("健康状态", ""),
+            "配置编号": config.get("配置编号"),
+            "缓存大小": config.get("缓存大小"),
+            "淘汰策略": config.get("淘汰策略", ""),
+            "配置状态": config.get("status", ""),
+            "最近刷新": config.get("最近刷新", ""),
+        }
+
+    def estimate_gateway_cache_space(self, gateway_id: str) -> dict[str, Any]:
+        """网关缓存空间测算：同轮健康+缓存配置快照，按现有算法估算。
+
+        测算条数与释放容量沿用现行算法（MB 解析、异常状态条目估算、
+        无效值兜底 256MB）；测算证据由服务端台账保留，供续办配置调整
+        引用与追溯。健康侧解释来自网关管理，容量侧解释来自边缘缓存。
+        """
+        if self._find_gateway(gateway_id) is None:
+            return {"ok": False, "message": f"网关 {gateway_id} 不存在"}
+        if self._find_gateway_cache(gateway_id) is None:
+            return {"ok": False, "message": f"网关 {gateway_id} 未配置边缘缓存，无法测算"}
+
+        snapshot = self._snapshot_gateway_cache(gateway_id)
+        size_mb = parse_cache_size_mb(snapshot["缓存大小"])
+        abnormal = is_gateway_abnormal(snapshot["网关状态"], snapshot["健康状态"])
+        release = estimate_cache_release(size_mb, abnormal)
+
+        estimate = cache_adjustment_ledger.new_estimate({
+            **snapshot,
+            "解析MB": size_mb,
+            "异常状态": abnormal,
+            "测算条数": release["测算条数"],
+            "释放容量MB": release["释放容量MB"],
+            "测算时间": _now(),
+        })
+        return {
+            "ok": True,
+            "message": (
+                f"网关 {gateway_id} 缓存空间测算完成："
+                f"{release['测算条数']} 条 / {release['释放容量MB']}MB"
+            ),
+            "estimate": estimate,
+            "健康解释": explain_health_snapshot(snapshot["网关状态"], snapshot["健康状态"]),
+            "容量解释": explain_capacity_snapshot(snapshot["缓存大小"], size_mb, abnormal),
+        }
+
+    def list_cache_estimates(self, gateway_id: str | None = None) -> list[dict[str, Any]]:
+        """查询服务端保留的测算证据列表。"""
+        estimates = cache_adjustment_ledger.estimates
+        if gateway_id:
+            estimates = [e for e in estimates if e.get("网关编号") == gateway_id]
+        return [dict(e) for e in estimates]
+
+    def submit_cache_adjustment(self, gateway_id: str, estimate_id: str) -> dict[str, Any]:
+        """用户以查到的空间发起续办配置调整申请。
+
+        - 测算证据必须来自服务端台账且属于本网关，防止跨单混用；
+        - 与同网关待办理的调整单相遇时互相标记冲突，各自结果仍可核对。
+        """
+        estimate = cache_adjustment_ledger.find_estimate(estimate_id)
+        if estimate is None:
+            return {"ok": False, "message": f"测算证据 {estimate_id} 不存在或已失效"}
+        if estimate.get("网关编号") != gateway_id:
+            return {
+                "ok": False,
+                "message": f"测算证据 {estimate_id} 属于网关 {estimate.get('网关编号')}，不能用于 {gateway_id}",
+            }
+
+        conflicts = cache_adjustment_ledger.pending_adjustments(gateway_id)
+        adjustment = cache_adjustment_ledger.new_adjustment({
+            "网关编号": gateway_id,
+            "配置编号": estimate.get("配置编号"),
+            "测算编号": estimate_id,
+            "原测算证据": dict(estimate),
+            "办理依据": None,
+            "核对结果": None,
+            "执行结果": None,
+            "冲突标记": bool(conflicts),
+            "冲突单号": [adj.get("调整编号") for adj in conflicts],
+            "status": "待办理",
+            "申请时间": _now(),
+            "办结时间": "",
+            "中止时间": "",
+        })
+        for other in conflicts:
+            other["冲突标记"] = True
+            other.setdefault("冲突单号", []).append(adjustment["调整编号"])
+
+        message = f"续办配置调整 {adjustment['调整编号']} 已受理"
+        if conflicts:
+            message += f"，与 {len(conflicts)} 笔待办理调整冲突：{'、'.join(adjustment['冲突单号'])}"
+        return {"ok": True, "message": message, "adjustment": adjustment}
+
+    def list_cache_adjustments(self, gateway_id: str | None = None) -> list[dict[str, Any]]:
+        """查询续办配置调整单列表。"""
+        adjustments = cache_adjustment_ledger.adjustments
+        if gateway_id:
+            adjustments = [a for a in adjustments if a.get("网关编号") == gateway_id]
+        return [dict(a) for a in adjustments]
+
+    def get_cache_adjustment(self, adjustment_id: str) -> dict[str, Any]:
+        """调整详情：同时给出服务端保留的原测算证据与实际办理依据。
+
+        两次调整相遇后仍应能核对各自结果：冲突对方的实时状态与依据
+        一并返回；待办理时补充当前轮次快照，便于办结前核对。
+        """
+        adjustment = cache_adjustment_ledger.find_adjustment(adjustment_id)
+        if adjustment is None:
+            return {"ok": False, "message": f"调整单 {adjustment_id} 不存在"}
+
+        detail = dict(adjustment)
+        counterparts = []
+        for no in adjustment.get("冲突单号", []):
+            other = cache_adjustment_ledger.find_adjustment(no)
+            if other is not None:
+                counterparts.append({
+                    "调整编号": other.get("调整编号"),
+                    "status": other.get("status"),
+                    "测算编号": other.get("测算编号"),
+                    "办理依据": other.get("办理依据"),
+                })
+        detail["冲突对方"] = counterparts
+
+        gateway_id = adjustment.get("网关编号", "")
+        if adjustment.get("status") == "待办理" and self._find_gateway_cache(gateway_id) is not None:
+            detail["当前轮次"] = self._snapshot_gateway_cache(gateway_id)
+
+        evidence = adjustment.get("原测算证据") or {}
+        detail["健康解释"] = explain_health_snapshot(
+            evidence.get("网关状态", ""), evidence.get("健康状态", ""),
+        )
+        basis = adjustment.get("办理依据") or evidence
+        detail["容量解释"] = explain_capacity_snapshot(
+            basis.get("缓存大小"), basis.get("解析MB", 0), basis.get("异常状态", False),
+        )
+        return {"ok": True, "adjustment": detail}
+
+    def settle_cache_adjustment(self, adjustment_id: str) -> dict[str, Any]:
+        """办结续办调整：核对实际生效轮次，边缘缓存按最终证据执行。
+
+        办理依据始终按办结时实际生效的健康与缓存配置核定，不继承
+        其他调整单（含已中止单）未生效的容量；原测算证据保留可追溯。
+        """
+        adjustment = cache_adjustment_ledger.find_adjustment(adjustment_id)
+        if adjustment is None:
+            return {"ok": False, "message": f"调整单 {adjustment_id} 不存在"}
+        if adjustment.get("status") != "待办理":
+            return {
+                "ok": False,
+                "message": f"调整单 {adjustment_id} 当前状态为 {adjustment.get('status')}，不能办结",
+            }
+
+        gateway_id = adjustment.get("网关编号", "")
+        if self._find_gateway(gateway_id) is None:
+            return {"ok": False, "message": f"网关 {gateway_id} 已不存在，无法办结"}
+        config = self._find_gateway_cache(gateway_id)
+        if config is None:
+            return {"ok": False, "message": f"网关 {gateway_id} 的边缘缓存配置已不存在，无法办结"}
+
+        # 办结时实际生效的一轮（最终证据）
+        snapshot = self._snapshot_gateway_cache(gateway_id)
+        size_mb = parse_cache_size_mb(snapshot["缓存大小"])
+        abnormal = is_gateway_abnormal(snapshot["网关状态"], snapshot["健康状态"])
+        release = estimate_cache_release(size_mb, abnormal)
+        basis = {
+            **snapshot,
+            "解析MB": size_mb,
+            "异常状态": abnormal,
+            "测算条数": release["测算条数"],
+            "释放容量MB": release["释放容量MB"],
+            "核定时间": _now(),
+        }
+
+        # 核对实际用的是哪一轮：与原测算证据逐项比对
+        original = adjustment.get("原测算证据") or {}
+        round_fields = ["配置编号", "缓存大小", "最近刷新", "网关状态", "健康状态", "配置状态"]
+        check = {
+            "轮次一致": all(basis.get(f) == original.get(f) for f in round_fields),
+            "原测算轮次": {**{f: original.get(f) for f in round_fields}, "测算时间": original.get("测算时间")},
+            "实际生效轮次": {**{f: basis.get(f) for f in round_fields}, "核定时间": basis.get("核定时间")},
+        }
+
+        # 边缘缓存按最终证据执行对应操作（沿用失效既有行为：有条目失效时刷新缓存时间）
+        executed = None
+        if basis["测算条数"] > 0:
+            config["最近刷新"] = _now()
+            executed = {
+                "配置编号": config.get("配置编号"),
+                "失效条目数": basis["测算条数"],
+                "释放空间MB": basis["释放容量MB"],
+                "最近刷新": config.get("最近刷新"),
+            }
+
+        adjustment["办理依据"] = basis
+        adjustment["核对结果"] = check
+        adjustment["执行结果"] = executed
+        adjustment["status"] = "已办结"
+        adjustment["办结时间"] = _now()
+
+        return {
+            "ok": True,
+            "message": (
+                f"调整单 {adjustment_id} 已办结：按实际生效轮次 {basis['缓存大小']} 核定 "
+                f"{basis['测算条数']} 条 / {basis['释放容量MB']}MB"
+            ),
+            "adjustment": adjustment,
+        }
+
+    def abort_cache_adjustment(self, adjustment_id: str) -> dict[str, Any]:
+        """中止续办调整：仅标记本单，不改动任何其他调整单。
+
+        其他调整单的办理依据仍在各自办结时按实际生效轮次核定，
+        不会继承本单未生效的容量。
+        """
+        adjustment = cache_adjustment_ledger.find_adjustment(adjustment_id)
+        if adjustment is None:
+            return {"ok": False, "message": f"调整单 {adjustment_id} 不存在"}
+        if adjustment.get("status") != "待办理":
+            return {
+                "ok": False,
+                "message": f"调整单 {adjustment_id} 当前状态为 {adjustment.get('status')}，不能中止",
+            }
+        adjustment["status"] = "已中止"
+        adjustment["中止时间"] = _now()
+        return {
+            "ok": True,
+            "message": f"调整单 {adjustment_id} 已中止，其未生效容量不影响其他调整单",
+            "adjustment": adjustment,
+        }
 
     # ========================
     # Flow 8: firmware_ota + aggregate_sink → 固件升级与聚合分发

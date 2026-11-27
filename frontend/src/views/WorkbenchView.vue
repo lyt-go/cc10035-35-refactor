@@ -70,6 +70,8 @@
       </tbody>
     </table>
 
+    <GatewayCacheAdjustPanel v-if="showCacheAdjustPanel" />
+
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
@@ -104,9 +106,12 @@ import {
   runAction as applyAction,
 } from '@/api/backend-service'
 import type { EntryRow } from '@/data/types'
+import GatewayCacheAdjustPanel from '@/views/GatewayCacheAdjustPanel.vue'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+// 网关管理/边缘缓存两个模块挂载「缓存空间测算与续办配置调整」面板
+const showCacheAdjustPanel = meta.key === 'gateway_mgmt' || meta.key === 'edge_cache'
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')
